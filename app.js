@@ -1,7 +1,8 @@
 // Plastic-Free Great Lakes Challenge: a working prototype.
 // No server needed for data: everything is saved in this browser (localStorage).
-// The live quiz links the teacher's screen and student tabs with BroadcastChannel,
-// so students join from other tabs/windows on the same computer (a real launch would use a server).
+// The live quiz links the teacher's screen to students two ways: other tabs on the same computer
+// (BroadcastChannel) and other phones and laptops (PeerJS: a direct WebRTC link; PeerJS's free
+// public server only introduces the devices). Scores and schools stay saved on the teacher's browser.
 
 import { WEEKS } from './content.js';
 
@@ -493,6 +494,77 @@ function lesson(n) {
   ];
 }
 
+// ---------- game link ----------
+const peerId = (pin) => `pfgl-game-${pin}`;
+function hostLink(pin, onMsg, onReady) {
+  const bc = new BroadcastChannel(`pfgl-${pin}`);
+  const conns = new Set();
+  let seq = 0;
+  let peer = null;
+  bc.onmessage = ({ data }) => onMsg(data);
+  if (window.Peer) {
+    peer = new window.Peer(peerId(pin), { debug: 0 });
+    peer.on('open', () => onReady(true));
+    peer.on('error', () => onReady(false));
+    peer.on('connection', (c) => {
+      conns.add(c);
+      c.on('data', onMsg);
+      c.on('close', () => conns.delete(c));
+    });
+  } else setTimeout(() => onReady(false));
+  const link = {
+    send(m) {
+      const msg = { ...m, seq: ++seq };
+      bc.postMessage(msg);
+      for (const c of conns) if (c.open) c.send(msg);
+    },
+    close() {
+      link.send({ t: 'closed' });
+      setTimeout(() => {
+        bc.close();
+        peer?.destroy();
+      }, 300);
+    },
+  };
+  return link;
+}
+function playerLink(pin, onMsg) {
+  const bc = new BroadcastChannel(`pfgl-${pin}`);
+  let last = 0;
+  let peer = null;
+  let conn = null;
+  const queue = [];
+  // the same message can arrive both ways on one computer: handle it once
+  const got = (m) => {
+    if (m?.seq) {
+      if (m.seq <= last) return;
+      last = m.seq;
+    }
+    onMsg(m);
+  };
+  bc.onmessage = ({ data }) => got(data);
+  if (window.Peer) {
+    peer = new window.Peer({ debug: 0 });
+    peer.on('open', () => {
+      conn = peer.connect(peerId(pin), { reliable: true });
+      conn.on('open', () => queue.splice(0).forEach((m) => conn.send(m)));
+      conn.on('data', got);
+    });
+    peer.on('error', () => {});
+  }
+  return {
+    send(m) {
+      bc.postMessage(m);
+      if (conn?.open) conn.send(m);
+      else queue.push(m);
+    },
+    close() {
+      bc.close();
+      peer?.destroy();
+    },
+  };
+}
+
 // ---------- live quiz: teacher's screen ----------
 const BOT_NAMES = [
   'Ava',
@@ -527,7 +599,16 @@ function host(n) {
   }
   const w = WEEKS[n - 1];
   const pin = String(Math.floor(100000 + Math.random() * 900000));
-  const ch = new BroadcastChannel(`pfgl-${pin}`);
+  let online = null; // true once other devices can join
+  const seenJoins = new Set();
+  const ch = hostLink(
+    pin,
+    (m) => onMsg(m),
+    (ok) => {
+      online = ok;
+      if (stage === 'lobby') draw();
+    },
+  );
   const players = new Map(); // name -> { score, bot, answer, ms, gain }
   const timers = [];
   let stage = 'lobby';
@@ -536,7 +617,6 @@ function host(n) {
   let tick = null;
 
   cleanup = () => {
-    ch.postMessage({ t: 'closed' });
     ch.close();
     timers.forEach(clearTimeout);
     clearInterval(tick);
@@ -544,11 +624,13 @@ function host(n) {
 
   const body = h('div', { class: 'stage-body' });
   const top = h('span', { class: 'pill' }, `Week ${n} quiz`);
-  const send = (m) => ch.postMessage(m);
+  const send = (m) => ch.send(m);
   const ranked = () => [...players.entries()].map(([name, p]) => ({ name, ...p })).sort((a, b) => b.score - a.score);
 
-  ch.onmessage = ({ data: m }) => {
-    if (m.t === 'join') {
+  function onMsg(m) {
+    if (m?.t === 'join') {
+      if (seenJoins.has(m.id)) return;
+      seenJoins.add(m.id);
       if (stage !== 'lobby') return send({ t: 'reject', id: m.id, why: 'This game already started.' });
       let name = m.name.slice(0, 16);
       let k = 2;
@@ -557,8 +639,8 @@ function host(n) {
       send({ t: 'welcome', id: m.id, name, school: me.name });
       draw();
     }
-    if (m.t === 'ans' && stage === 'question') answer(m.name, m.choice);
-  };
+    if (m?.t === 'ans' && stage === 'question') answer(m.name, m.choice);
+  }
 
   function answer(name, choice) {
     const p = players.get(name);
@@ -639,11 +721,16 @@ function host(n) {
     body.replaceChildren();
     if (stage === 'lobby') {
       const url = `${location.origin}${location.pathname}#/play`;
+      const site = `${location.host}${location.pathname}`.replace(/\/(index\.html)?$/, '');
       body.append(
         h('div', { class: 'pill' }, w.topic),
-        h('p', { style: 'font-size:20px;margin:22px 0 0' }, 'Students: open ', h('b', {}, 'Join a game'), ' and type this PIN'),
+        h('p', { style: 'font-size:20px;margin:22px 0 0' }, 'Students: go to ', h('b', {}, site), ', tap ', h('b', {}, 'Join a game'), ' and type this PIN'),
         h('div', { class: 'pin' }, pin.replace(/(\d{3})(\d{3})/, '$1 $2')),
-        h('p', { class: 'small', style: 'opacity:.7;margin:0' }, url),
+        h(
+          'p',
+          { class: 'small', style: 'opacity:.7;margin:0' },
+          online === null ? 'Connecting…' : online ? 'Phones, tablets and laptops can join.' : 'No internet link right now: students can join from tabs on this computer.',
+        ),
         h(
           'div',
           { class: 'joined' },
@@ -799,10 +886,10 @@ function play() {
 
   function connect(pin, name) {
     ch?.close();
-    ch = new BroadcastChannel(`pfgl-${pin}`);
     const id = uid();
-    const fail = setTimeout(() => joinScreen('No game found with that PIN. Check the number on the big screen.'), 1500);
-    ch.onmessage = ({ data: m }) => {
+    wait('Joining…', 'Finding your teacher’s game.');
+    const fail = setTimeout(() => joinScreen('No game found with that PIN. Check the number on the big screen.'), window.Peer ? 9000 : 1500);
+    ch = playerLink(pin, (m) => {
       if (m.t === 'welcome' && m.id === id) {
         clearTimeout(fail);
         myName = m.name;
@@ -820,8 +907,8 @@ function play() {
         wait(`You finished #${r.rank}`, `${fmt(r.score)} points for your school. Nice work!`);
       }
       if (m.t === 'closed') joinScreen('The teacher ended the game.');
-    };
-    ch.postMessage({ t: 'join', id, name });
+    });
+    ch.send({ t: 'join', id, name });
   }
 
   function wait(big, small) {
@@ -852,7 +939,7 @@ function play() {
               {
                 class: `tile t${k}`,
                 onclick: () => {
-                  ch.postMessage({ t: 'ans', name: myName, choice: k });
+                  ch.send({ t: 'ans', name: myName, choice: k });
                   wait('Answer in!', 'Waiting for everyone else…');
                 },
               },
